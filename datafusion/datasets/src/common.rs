@@ -1,4 +1,4 @@
-use datafusion::common::{DataFusionError, internal_datafusion_err, internal_err};
+use datafusion::common::{DataFusionError, internal_err};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use std::fs;
 use std::path::Path;
@@ -11,18 +11,20 @@ pub(crate) fn workspace_root() -> &'static Path {
         .expect("datasets crate should be at datafusion/datasets in the workspace")
 }
 
-pub fn get_queries(path: &str) -> Vec<String> {
-    let queries_dir = workspace_root().join(path);
-    let mut result = vec![];
-    for file in queries_dir.read_dir().unwrap() {
-        let file = file.unwrap();
-        let file_name = file.file_name().display().to_string();
-        if file_name.ends_with(".sql") {
-            result.push(file_name.trim_end_matches(".sql").to_string());
-        }
-    }
+include!(concat!(env!("OUT_DIR"), "/queries.rs"));
 
-    // Each element might be something like q12.sql or custom2.sql.
+fn queries(path: &str) -> &'static [(&'static str, &'static str)] {
+    QUERIES
+        .iter()
+        .find(|(dir, _)| *dir == path)
+        .map(|(_, queries)| *queries)
+        .unwrap_or_else(|| panic!("{path} isn't one of build.rs's query directories"))
+}
+
+pub fn get_queries(path: &str) -> Vec<String> {
+    let mut result: Vec<String> = queries(path).iter().map(|(id, _)| id.to_string()).collect();
+
+    // Each element might be something like q12 or custom2.
     // This orders the string list by the parsed integer number inside an arbitrary string.
     result.sort_by(|a, b| {
         // Extract numbers from both strings
@@ -45,29 +47,10 @@ pub fn get_queries(path: &str) -> Vec<String> {
 }
 
 pub fn get_query(path: &str, id: &str) -> Result<String, DataFusionError> {
-    let queries_dir = workspace_root().join(path);
-
-    if !queries_dir.exists() {
-        return internal_err!(
-            "Benchmark queries directory not found: {}",
-            queries_dir.display()
-        );
+    match queries(path).iter().find(|(query, _)| *query == id) {
+        Some((_, sql)) => Ok(sql.trim().to_string()),
+        None => internal_err!("Query not found: {path}/{id}.sql"),
     }
-
-    let query_file = queries_dir.join(format!("{id}.sql"));
-
-    if !query_file.exists() {
-        return internal_err!("Query file not found: {}", query_file.display());
-    }
-
-    let query_sql = fs::read_to_string(&query_file)
-        .map_err(|e| {
-            internal_datafusion_err!("Failed to read query file {}: {e}", query_file.display())
-        })?
-        .trim()
-        .to_string();
-
-    Ok(query_sql)
 }
 
 pub async fn register_tables(
@@ -88,4 +71,18 @@ pub async fn register_tables(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_dataset_has_its_queries_embedded() {
+        assert_eq!(crate::tpch::get_queries().len(), 22);
+        assert_eq!(crate::tpcds::get_queries().len(), 99);
+        assert_eq!(crate::clickbench::get_queries().len(), 43);
+        assert!(crate::tpch::get_query("q1").unwrap().starts_with("select"));
+        assert!(get_query("testdata/tpch/queries", "q0").is_err());
+    }
 }
